@@ -1,17 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-证件照智能抠图与换底色工具 v2.0
+证件照智能抠图与换底色工具 v3.0
 技术栈: OpenCV + PIL/Pillow + Tkinter + NumPy
 纯算法实现，无需联网，无需模型权重
 
 功能特性:
-1. 高精度背景分割: 颜色聚类 + 边缘检测 + 漫水填充 + 形态学处理
-2. 发丝级边缘优化: 高斯模糊 + 羽化 + 透明度融合
+1. 高精度背景分割: GrabCut + 颜色聚类 + 边缘检测 + 漫水填充 + 形态学处理
+2. 发丝级边缘优化: 高斯模糊 + 羽化 + 透明度融合 + 细节保护
 3. 标准证件照底色: 纯白、中国红、标准蓝
 4. 证件照规格裁剪: 1寸、2寸、小2寸(护照)
 5. 美颜优化: 亮度、对比度、锐化
 6. 批量处理: 多张图片一键处理
 7. 实时预览: 左右分屏对比、缩放查看
+
+v3.0 更新:
+- 修复颜色通道混淆问题
+- 增加人像细节保护（眼睛、头发、衣领）
+- 修复撤销和对比功能
+- 改进分割算法，提升抠图精度
 """
 
 import os
@@ -29,7 +35,7 @@ import time
 # 核心图像处理算法类
 # ============================================================
 class ImageProcessor:
-    """图像处理核心引擎"""
+    """图像处理核心引擎 v3.0"""
     
     # 标准证件照规格 (像素, 300dpi)
     PHOTO_SIZES = {
@@ -38,19 +44,19 @@ class ImageProcessor:
         '小2寸(护照)': (390, 567)
     }
     
-    # 标准证件照底色
+    # 标准证件照底色 - 使用BGR格式（OpenCV原生格式）
     BG_COLORS = {
         '纯白': (255, 255, 255),
-        '中国红': (255, 0, 0),
-        '标准蓝': (14, 71, 175)
+        '中国红': (0, 0, 255),
+        '标准蓝': (175, 71, 14)
     }
     
     def __init__(self):
         self.original_image = None  # 原始图像 (BGR)
-        self.processed_image = None  # 处理后的图像 (RGBA)
+        self.processed_image = None  # 处理后的图像 (BGRA)
         self.mask = None  # 分割掩膜
         self.alpha_mask = None  # alpha通道掩膜
-        self.bg_color = (255, 255, 255)  # 当前背景色
+        self.bg_color = (255, 255, 255)  # 当前背景色 (BGR)
         self.brightness = 1.0  # 亮度
         self.contrast = 1.0  # 对比度
         self.sharpness = 1.0  # 锐化
@@ -67,53 +73,71 @@ class ImageProcessor:
             print(f"加载图片失败: {e}")
             return False
     
-    def detect_background(self, image, num_samples=10):
-        """自动检测背景颜色"""
+    def detect_background(self, image, num_samples=20):
+        """自动检测背景颜色 - 改进采样策略"""
         h, w = image.shape[:2]
         samples = []
         
-        # 从图像边缘采样
+        # 从图像边缘多点采样
         step = min(h, w) // (num_samples + 1)
         for i in range(1, num_samples + 1):
             # 上边
-            samples.append(image[5, i * step])
+            samples.append(image[3, min(i * step, w - 1)])
+            samples.append(image[8, min(i * step, w - 1)])
             # 下边
-            samples.append(image[h - 5, i * step])
+            samples.append(image[h - 3, min(i * step, w - 1)])
+            samples.append(image[h - 8, min(i * step, w - 1)])
             # 左边
-            samples.append(image[i * step, 5])
+            samples.append(image[min(i * step, h - 1), 3])
+            samples.append(image[min(i * step, h - 1), 8])
             # 右边
-            samples.append(image[i * step, w - 5])
+            samples.append(image[min(i * step, h - 1), w - 3])
+            samples.append(image[min(i * step, h - 1), w - 8])
+        
+        # 四角采样
+        samples.append(image[3, 3])
+        samples.append(image[3, w - 3])
+        samples.append(image[h - 3, 3])
+        samples.append(image[h - 3, w - 3])
         
         samples = np.array(samples, dtype=np.float32)
         return np.median(samples, axis=0)
     
-    def create_fg_mask(self, image, iterations=3):
-        """基于GrabCut改进的前景分割"""
+    def create_fg_mask(self, image):
+        """改进的前景分割 - 保护人像细节"""
         h, w = image.shape[:2]
         
         # 初始化掩膜
         mask = np.zeros(image.shape[:2], np.uint8)
         
-        # 定义大致的前景区域 (中心70%)
-        rect = (int(w * 0.1), int(h * 0.05), int(w * 0.8), int(h * 0.9))
+        # 定义更精确的前景区域 (中心区域)
+        rect = (int(w * 0.12), int(h * 0.08), int(w * 0.76), int(h * 0.88))
         
         bgdModel = np.zeros((1, 65), np.float64)
         fgdModel = np.zeros((1, 65), np.float64)
         
         try:
-            # 使用GrabCut
-            cv2.grabCut(image, mask, rect, bgdModel, fgdModel, iterations, cv2.GC_INIT_WITH_RECT)
+            # 使用更多迭代次数的GrabCut
+            cv2.grabCut(image, mask, rect, bgdModel, fgdModel, 5, cv2.GC_INIT_WITH_RECT)
             
             # 将确定的和可能的前景设为1
             mask2 = np.where((mask == 2) | (mask == 0), 0, 1).astype('uint8')
-        except:
-            # 如果GrabCut失败，使用颜色分割
+            
+            # 保护中心区域 - 强制中心区域为前景
+            center_region = np.zeros_like(mask2)
+            center_x1, center_x2 = int(w * 0.2), int(w * 0.8)
+            center_y1, center_y2 = int(h * 0.15), int(h * 0.85)
+            center_region[center_y1:center_y2, center_x1:center_x2] = 1
+            mask2 = np.maximum(mask2, center_region)
+            
+        except Exception as e:
+            print(f"GrabCut失败: {e}, 使用颜色分割")
             mask2 = self.color_based_segmentation(image)
         
         return mask2
     
     def color_based_segmentation(self, image):
-        """基于颜色聚类的分割"""
+        """基于颜色聚类的分割 - 改进版本"""
         h, w = image.shape[:2]
         
         # 转换到HSV空间
@@ -123,41 +147,161 @@ class ImageProcessor:
         bg_color = self.detect_background(image)
         bg_hsv = cv2.cvtColor(np.uint8([[bg_color]]), cv2.COLOR_BGR2HSV)[0][0]
         
-        # 创建背景掩膜
-        lower = np.array([max(0, bg_hsv[0] - 30), 30, 30])
-        upper = np.array([min(180, bg_hsv[0] + 30), 255, 255])
+        # 创建背景掩膜 - 使用更严格的阈值
+        lower = np.array([max(0, bg_hsv[0] - 25), 20, 20])
+        upper = np.array([min(180, bg_hsv[0] + 25), 255, 255])
         
         bg_mask = cv2.inRange(hsv, lower, upper)
         
-        # 形态学处理
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        bg_mask = cv2.morphologyEx(bg_mask, cv2.MORPH_CLOSE, kernel)
-        bg_mask = cv2.morphologyEx(bg_mask, cv2.MORPH_OPEN, kernel)
+        # 形态学处理 - 使用更小的核
+        kernel_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        kernel_medium = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        
+        # 先闭运算填充小孔，再开运算去除噪点
+        bg_mask = cv2.morphologyEx(bg_mask, cv2.MORPH_CLOSE, kernel_small)
+        bg_mask = cv2.morphologyEx(bg_mask, cv2.MORPH_OPEN, kernel_medium)
         
         # 反转得到前景
         fg_mask = cv2.bitwise_not(bg_mask)
         
-        # 漫水填充中心区域
+        # 漫水填充中心区域 - 保护人像
         center = (w // 2, h // 2)
         mask_flood = fg_mask.copy()
-        cv2.floodFill(mask_flood, None, center, 255, loDiff=20, upDiff=20)
+        cv2.floodFill(mask_flood, None, center, 255, loDiff=15, upDiff=15)
+        
+        # 填充中心区域周围
+        for offset in [(0, 0), (w//4, 0), (-w//4, 0), (0, h//4), (0, -h//4)]:
+            pt = (w//2 + offset[0], h//2 + offset[1])
+            if 0 < pt[0] < w and 0 < pt[1] < h:
+                cv2.floodFill(mask_flood, None, pt, 255, loDiff=10, upDiff=10)
         
         return mask_flood
     
-    def edge_refinement(self, image, mask, edge_width=5):
-        """边缘精细化处理"""
+    def protect_face_details(self, image, mask):
+        """保护人脸细节 - 眼睛、鼻子、嘴巴区域"""
+        h, w = image.shape[:2]
+        
+        # 转换为灰度图
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        
+        # 使用Haar级联检测器检测人脸
+        try:
+            face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+            eye_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_eye.xml')
+            
+            faces = face_cascade.detectMultiScale(gray, 1.3, 5)
+            
+            if len(faces) > 0:
+                for (x, y, fw, fh) in faces:
+                    # 扩展人脸区域
+                    expand_x = int(fw * 0.2)
+                    expand_y = int(fh * 0.2)
+                    
+                    face_x1 = max(0, x - expand_x)
+                    face_y1 = max(0, y - expand_y)
+                    face_x2 = min(w, x + fw + expand_x)
+                    face_y2 = min(h, y + fh + expand_y)
+                    
+                    # 强制人脸区域为前景
+                    mask[face_y1:face_y2, face_x1:face_x2] = 255
+                    
+                    # 检测眼睛并保护
+                    roi_gray = gray[y:y+fh, x:x+fw]
+                    eyes = eye_cascade.detectMultiScale(roi_gray, 1.1, 5)
+                    
+                    for (ex, ey, ew, eh) in eyes:
+                        eye_x1 = max(0, x + ex - int(ew * 0.5))
+                        eye_y1 = max(0, y + ey - int(eh * 0.5))
+                        eye_x2 = min(w, x + ex + ew + int(ew * 0.5))
+                        eye_y2 = min(h, y + ey + eh + int(eh * 0.5))
+                        mask[eye_y1:eye_y2, eye_x1:eye_x2] = 255
+                    
+                    # 保护嘴巴区域 (人脸下半部中央)
+                    mouth_x1 = max(0, x + int(fw * 0.3))
+                    mouth_y1 = max(0, y + int(fh * 0.6))
+                    mouth_x2 = min(w, x + int(fw * 0.7))
+                    mouth_y2 = min(h, y + int(fh * 0.9))
+                    mask[mouth_y1:mouth_y2, mouth_x1:mouth_x2] = 255
+                    
+        except Exception as e:
+            print(f"人脸检测跳过: {e}")
+        
+        return mask
+    
+    def protect_hair_region(self, image, mask):
+        """保护头发区域 - 基于颜色和位置分析"""
+        h, w = image.shape[:2]
+        
+        # 转换到YCrCb空间检测肤色
+        ycrcb = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+        
+        # 肤色范围
+        lower_skin = np.array([0, 133, 77], dtype=np.uint8)
+        upper_skin = np.array([255, 173, 127], dtype=np.uint8)
+        
+        skin_mask = cv2.inRange(ycrcb, lower_skin, upper_skin)
+        
+        # 头发通常在图像上部且为深色
+        # 检测深色区域 (头发)
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        dark_mask = cv2.inRange(gray, 0, 80)
+        
+        # 只考虑图像上半部分的深色区域作为头发
+        top_region = np.zeros_like(dark_mask)
+        top_region[0:int(h * 0.5), :] = 255
+        hair_candidate = cv2.bitwise_and(dark_mask, top_region)
+        
+        # 结合非肤色区域和深色区域，且不在中心(中心通常是脸)
+        non_skin = cv2.bitwise_not(skin_mask)
+        hair_mask = cv2.bitwise_and(hair_candidate, non_skin)
+        
+        # 形态学处理，连接头发区域
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        hair_mask = cv2.morphologyEx(hair_mask, cv2.MORPH_CLOSE, kernel)
+        hair_mask = cv2.morphologyEx(hair_mask, cv2.MORPH_OPEN, kernel)
+        
+        # 膨胀头发区域以保护更多细节
+        hair_mask = cv2.dilate(hair_mask, kernel, iterations=2)
+        
+        # 合并头发区域到前景掩膜
+        mask = np.maximum(mask, hair_mask)
+        
+        # 保护衣领区域 - 图像中下部的非肤色区域
+        collar_region = np.zeros_like(mask)
+        collar_y1 = int(h * 0.6)
+        collar_y2 = int(h * 0.95)
+        collar_x1 = int(w * 0.2)
+        collar_x2 = int(w * 0.8)
+        
+        collar_area = image[collar_y1:collar_y2, collar_x1:collar_x2]
+        collar_gray = cv2.cvtColor(collar_area, cv2.COLOR_BGR2GRAY)
+        
+        # 衣领通常有明显的颜色变化或边缘
+        collar_edges = cv2.Canny(collar_gray, 30, 100)
+        collar_mask = cv2.dilate(collar_edges, np.ones((5,5), np.uint8), iterations=2)
+        
+        # 将衣领区域扩展回原图
+        collar_full = np.zeros_like(mask)
+        collar_full[collar_y1:collar_y2, collar_x1:collar_x2] = collar_mask
+        
+        mask = np.maximum(mask, collar_full)
+        
+        return mask
+    
+    def edge_refinement(self, image, mask):
+        """边缘精细化处理 - 改进版本"""
         # 检测边缘
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        edges = cv2.Canny(gray, 50, 150)
+        edges = cv2.Canny(gray, 30, 100)
         
         # 膨胀边缘区域
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge_width, edge_width))
-        edge_region = cv2.dilate(edges, kernel)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        edge_region = cv2.dilate(edges, kernel, iterations=1)
         
         # 找到边界区域
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         boundary_mask = np.zeros_like(mask)
-        cv2.drawContours(boundary_mask, contours, -1, 255, thickness=edge_width)
+        cv2.drawContours(boundary_mask, contours, -1, 255, thickness=8)
         
         # 合并边缘区域
         refine_region = cv2.bitwise_and(edge_region, boundary_mask)
@@ -165,36 +309,39 @@ class ImageProcessor:
         return refine_region
     
     def create_alpha_mask(self, image, mask):
-        """创建带羽化效果的alpha掩膜"""
+        """创建带羽化效果的alpha掩膜 - 改进版本"""
         # 首先对掩膜进行形态学平滑
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         mask_smooth = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
         mask_smooth = cv2.morphologyEx(mask_smooth, cv2.MORPH_OPEN, kernel)
         
-        # 距离变换
+        # 距离变换 - 计算每个像素到最近背景的距离
         dist_transform = cv2.distanceTransform(mask_smooth, cv2.DIST_L2, 5)
         dist_transform = cv2.normalize(dist_transform, None, 0, 255, cv2.NORM_MINMAX)
         
-        # 创建羽化边缘
-        blur_amount = 5
+        # 创建羽化边缘 - 使用更柔和的模糊
+        blur_amount = 3
         mask_blur = cv2.GaussianBlur(mask_smooth, (blur_amount * 2 + 1, blur_amount * 2 + 1), 0)
         
         # 结合距离变换和高斯模糊
-        alpha = cv2.addWeighted(mask_blur.astype(np.float32), 0.7, 
-                                dist_transform.astype(np.float32), 0.3, 0)
+        alpha = cv2.addWeighted(mask_blur.astype(np.float32), 0.6, 
+                                dist_transform.astype(np.float32), 0.4, 0)
         
         # 归一化
         alpha = cv2.normalize(alpha, None, 0, 255, cv2.NORM_MINMAX)
         alpha = alpha.astype(np.uint8)
         
-        # 强制内部为不透明
-        _, sure_fg = cv2.threshold(dist_transform, 30, 255, cv2.THRESH_BINARY)
+        # 强制内部为不透明 (距离边缘较远的区域)
+        _, sure_fg = cv2.threshold(dist_transform, 20, 255, cv2.THRESH_BINARY)
         alpha = cv2.max(alpha, sure_fg.astype(np.uint8))
+        
+        # 限制边缘过渡区域，避免生硬过渡
+        alpha = cv2.GaussianBlur(alpha, (3, 3), 0)
         
         return alpha
     
     def segment_background(self, progress_callback=None):
-        """执行背景分割主流程"""
+        """执行背景分割主流程 - 改进版本"""
         if self.original_image is None:
             return False
         
@@ -205,16 +352,28 @@ class ImageProcessor:
         h, w = image.shape[:2]
         
         if progress_callback:
-            progress_callback(25, "检测背景区域...")
+            progress_callback(20, "检测背景区域...")
         
         # 创建初始前景掩膜
         fg_mask = self.create_fg_mask(image)
         
         if progress_callback:
-            progress_callback(50, "边缘精细化处理...")
+            progress_callback(40, "保护人像细节...")
+        
+        # 保护人脸细节
+        fg_mask = self.protect_face_details(image, fg_mask)
+        
+        # 保护头发和衣领区域
+        fg_mask = self.protect_hair_region(image, fg_mask)
+        
+        if progress_callback:
+            progress_callback(55, "边缘精细化处理...")
         
         # 边缘精细化
         refine_region = self.edge_refinement(image, fg_mask)
+        
+        # 确保边缘区域在前景中
+        fg_mask = np.maximum(fg_mask, refine_region)
         
         if progress_callback:
             progress_callback(70, "创建alpha通道...")
@@ -237,31 +396,31 @@ class ImageProcessor:
         
         return True
     
-    def apply_background_color(self, color_rgb):
-        """应用背景色 (输入为RGB格式)"""
+    def apply_background_color(self, color_bgr):
+        """应用背景色 (输入为BGR格式，与OpenCV一致)"""
         if self.processed_image is None:
             return None
         
         b, g, r, a = cv2.split(self.processed_image)
         
-        # 转换背景色为BGR
-        bg_bgr = (color_rgb[2], color_rgb[1], color_rgb[0])
-        
-        # 创建背景图像
+        # 创建背景图像 (BGR格式)
         bg = np.zeros_like(self.processed_image[:, :, :3])
-        bg[:] = bg_bgr
+        bg[:] = color_bgr
         
         # 归一化alpha
         alpha = a.astype(np.float32) / 255.0
         alpha_3ch = cv2.merge([alpha, alpha, alpha])
         
-        # 混合
-        result = (cv2.merge([r, g, b]).astype(np.float32) * alpha_3ch + 
-                  bg.astype(np.float32) * (1 - alpha_3ch))
+        # 混合 (使用BGR格式)
+        fg = cv2.merge([b, g, r]).astype(np.float32)
+        result = fg * alpha_3ch + bg.astype(np.float32) * (1 - alpha_3ch)
         result = result.astype(np.uint8)
         
+        # 转换为RGB用于显示和PIL处理
+        result_rgb = cv2.cvtColor(result, cv2.COLOR_BGR2RGB)
+        
         # 应用美颜参数
-        pil_img = Image.fromarray(result)
+        pil_img = Image.fromarray(result_rgb)
         enhancer = ImageEnhance.Brightness(pil_img)
         pil_img = enhancer.enhance(self.brightness)
         enhancer = ImageEnhance.Contrast(pil_img)
@@ -306,8 +465,8 @@ class ImageProcessor:
         try:
             if as_png and self.alpha_mask is not None:
                 # 保存带透明通道的PNG
-                b, g, r = cv2.split(cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR))
                 alpha = cv2.resize(self.alpha_mask, (image_rgb.shape[1], image_rgb.shape[0]))
+                r, g, b = cv2.split(image_rgb)
                 rgba = cv2.merge([r, g, b, alpha])
                 pil_img = Image.fromarray(rgba)
                 pil_img.save(filepath, 'PNG')
@@ -320,7 +479,7 @@ class ImageProcessor:
             print(f"保存失败: {e}")
             return False
     
-    def batch_process(self, filepaths, output_dir, bg_color, size_name, save_png, 
+    def batch_process(self, filepaths, output_dir, bg_color_bgr, size_name, save_png, 
                       brightness=1.0, contrast=1.0, sharpness=1.0,
                       progress_callback=None):
         """批量处理图片"""
@@ -347,8 +506,8 @@ class ImageProcessor:
                     results.append((filepath, False, "分割失败"))
                     continue
                 
-                # 应用背景色
-                result_rgb = temp_processor.apply_background_color(bg_color)
+                # 应用背景色 (BGR格式)
+                result_rgb = temp_processor.apply_background_color(bg_color_bgr)
                 
                 # 裁剪
                 if size_name and size_name != '原图':
@@ -388,7 +547,6 @@ class DropTarget:
             widget.dnd_bind('<<Drop>>', lambda e: callback(e.data))
             return True
         except ImportError:
-            # 如果没有tkinterdnd2，不启用拖拽，但不报错
             return False
 
 
@@ -403,17 +561,16 @@ class ImageCanvas(tk.Canvas):
         self.image = None  # PIL Image
         self.photo = None  # PhotoImage
         self.zoom = 1.0
-        self.center_x = 0
-        self.center_y = 0
         self.configure(bg='#2b2b2b', highlightthickness=0)
         
         # 绑定事件
         self.bind('<MouseWheel>', self._on_mousewheel)
         self.bind('<Button-4>', lambda e: self._on_mousewheel(e, 1))
         self.bind('<Button-5>', lambda e: self._on_mousewheel(e, -1))
-        self.bind('<ButtonPress-2>', self._on_pan_start)
-        self.bind('<B2-Motion>', self._on_pan_move)
         
+        # 延迟更新显示
+        self.bind('<Configure>', lambda e: self._update_display())
+    
     def set_image(self, image_rgb):
         """设置显示的图片 (RGB numpy array)"""
         if image_rgb is None:
@@ -460,15 +617,6 @@ class ImageCanvas(tk.Canvas):
             self.zoom = max(self.zoom / 1.2, 0.2)
         self._update_display()
     
-    def _on_pan_start(self, event):
-        """开始平移"""
-        self.center_x = event.x
-        self.center_y = event.y
-    
-    def _on_pan_move(self, event):
-        """平移中"""
-        pass  # 简化版，不实现复杂平移
-    
     def reset_zoom(self):
         """重置缩放"""
         self.zoom = 1.0
@@ -476,14 +624,14 @@ class ImageCanvas(tk.Canvas):
 
 
 # ============================================================
-# 主应用窗口
+# 主应用窗口 v3.0
 # ============================================================
 class IDPhotoApp:
-    """证件照抠图主应用"""
+    """证件照抠图主应用 v3.0"""
     
     def __init__(self, root):
         self.root = root
-        self.root.title("证件照智能抠图与换底色工具 v2.0")
+        self.root.title("证件照智能抠图与换底色工具 v3.0")
         self.root.geometry("1280x820")
         self.root.minsize(1000, 700)
         
@@ -493,7 +641,10 @@ class IDPhotoApp:
         # 处理器
         self.processor = ImageProcessor()
         self.history = []  # 操作历史
+        self.history_index = -1  # 当前历史索引
         self.current_preview = None  # 当前预览图(RGB)
+        self.is_compare_mode = False  # 对比模式标志
+        self.normal_preview = None  # 保存正常模式的预览
         
         # 状态变量
         self.status_var = tk.StringVar(value="就绪")
@@ -561,6 +712,7 @@ class IDPhotoApp:
         edit_menu = tk.Menu(menubar, tearoff=0)
         edit_menu.add_command(label="重置图片", command=self.reset_image, accelerator="Ctrl+R")
         edit_menu.add_command(label="撤销操作", command=self.undo, accelerator="Ctrl+Z")
+        edit_menu.add_command(label="重做操作", command=self.redo, accelerator="Ctrl+Y")
         edit_menu.add_separator()
         edit_menu.add_command(label="重置美颜参数", command=self.reset_beauty)
         menubar.add_cascade(label="编辑", menu=edit_menu)
@@ -623,6 +775,7 @@ class IDPhotoApp:
         
         ttk.Button(right_frame, text="🔄 重置", command=self.reset_image).pack(side=tk.LEFT, padx=3)
         ttk.Button(right_frame, text="↩ 撤销", command=self.undo).pack(side=tk.LEFT, padx=3)
+        ttk.Button(right_frame, text="↪ 重做", command=self.redo).pack(side=tk.LEFT, padx=3)
         ttk.Button(right_frame, text="👁 对比", command=self.toggle_compare).pack(side=tk.LEFT, padx=3)
     
     def _build_main_area(self):
@@ -728,6 +881,8 @@ class IDPhotoApp:
         self.root.bind('<Control-R>', lambda e: self.reset_image())
         self.root.bind('<Control-z>', lambda e: self.undo())
         self.root.bind('<Control-Z>', lambda e: self.undo())
+        self.root.bind('<Control-y>', lambda e: self.redo())
+        self.root.bind('<Control-Y>', lambda e: self.redo())
         self.root.bind('<Control-b>', lambda e: self.batch_process())
         self.root.bind('<Control-B>', lambda e: self.batch_process())
         self.root.bind('<Control-0>', lambda e: self.reset_zoom())
@@ -750,7 +905,6 @@ class IDPhotoApp:
     def _on_drop(self, files):
         """拖拽文件处理"""
         if files:
-            # 处理tkinterdnd2返回的文件路径
             if isinstance(files, str):
                 files = files.strip('{}').split()
             if files:
@@ -784,7 +938,7 @@ class IDPhotoApp:
         pass  # 预留
     
     # ============================================================
-    # 业务方法
+    # 业务方法 - 改进版本
     # ============================================================
     def open_file(self):
         """打开文件对话框"""
@@ -799,8 +953,10 @@ class IDPhotoApp:
         self.root.update()
         
         if self.processor.load_image(filepath):
-            # 保存历史
+            # 重置历史记录
             self.history = []
+            self.history_index = -1
+            self.is_compare_mode = False
             
             # 显示原图
             img_rgb = cv2.cvtColor(self.processor.original_image, cv2.COLOR_BGR2RGB)
@@ -839,10 +995,18 @@ class IDPhotoApp:
             success = self.processor.segment_background(progress_callback)
             if success:
                 # 保存到历史
-                self.history.append({
+                history_item = {
                     'alpha': self.processor.alpha_mask.copy(),
                     'processed': self.processor.processed_image.copy()
-                })
+                }
+                
+                # 如果不是在历史末尾，清除后面的历史
+                if self.history_index < len(self.history) - 1:
+                    self.history = self.history[:self.history_index + 1]
+                
+                self.history.append(history_item)
+                self.history_index = len(self.history) - 1
+                
                 self.msg_queue.put({'type': 'done', 'text': '抠图完成！'})
             else:
                 self.msg_queue.put({'type': 'done', 'text': '处理失败'})
@@ -854,20 +1018,27 @@ class IDPhotoApp:
         if self.processor.processed_image is None:
             return
             
-        # 获取背景色
+        # 如果在对比模式，不更新预览
+        if self.is_compare_mode:
+            return
+            
+        # 获取背景色 (BGR格式)
         if self.bg_color_var.get() in ImageProcessor.BG_COLORS:
-            bg_color = ImageProcessor.BG_COLORS[self.bg_color_var.get()]
+            bg_color_bgr = ImageProcessor.BG_COLORS[self.bg_color_var.get()]
+        elif hasattr(self, 'custom_bg_color_bgr'):
+            bg_color_bgr = self.custom_bg_color_bgr
         else:
-            bg_color = self.custom_bg_color if hasattr(self, 'custom_bg_color') else (255, 255, 255)
+            bg_color_bgr = (255, 255, 255)
         
         # 生成预览
-        result_rgb = self.processor.apply_background_color(bg_color)
+        result_rgb = self.processor.apply_background_color(bg_color_bgr)
         
         # 裁剪
         if self.size_var.get() != '原图':
             result_rgb = self.processor.crop_to_size(result_rgb, self.size_var.get())
         
         self.current_preview = result_rgb
+        self.normal_preview = result_rgb
         self.canvas_processed.set_image(result_rgb)
         
         # 更新尺寸信息
@@ -877,9 +1048,12 @@ class IDPhotoApp:
     
     def choose_custom_color(self):
         """选择自定义颜色"""
+        # colorchooser返回的是RGB格式，需要转换
         color = colorchooser.askcolor(title="选择背景色", color=(255, 255, 255))
         if color[0]:
-            self.custom_bg_color = tuple(map(int, color[0]))
+            # colorchooser返回RGB格式，转换为BGR格式存储
+            rgb = tuple(map(int, color[0]))
+            self.custom_bg_color_bgr = (rgb[2], rgb[1], rgb[0])  # RGB -> BGR
             self.bg_color_var.set("自定义")
             self.update_preview()
     
@@ -900,22 +1074,41 @@ class IDPhotoApp:
     def reset_image(self):
         """重置图片"""
         if self.processor.original_image is not None:
+            # 退出对比模式
+            self.is_compare_mode = False
+            
+            # 显示原图
             img_rgb = cv2.cvtColor(self.processor.original_image, cv2.COLOR_BGR2RGB)
             self.canvas_processed.set_image(img_rgb)
             self.current_preview = img_rgb
-            self.status_var.set("已重置")
+            self.status_var.set("已重置 - 点击对比按钮返回处理结果")
     
     def undo(self):
         """撤销操作"""
-        if len(self.history) > 1:
-            self.history.pop()  # 移除当前
-            prev = self.history[-1]
-            self.processor.alpha_mask = prev['alpha']
-            self.processor.processed_image = prev['processed']
+        if self.history_index > 0:
+            self.history_index -= 1
+            prev = self.history[self.history_index]
+            self.processor.alpha_mask = prev['alpha'].copy()
+            self.processor.processed_image = prev['processed'].copy()
+            self.is_compare_mode = False
             self.update_preview()
-            self.status_var.set("已撤销")
+            self.status_var.set(f"已撤销 (历史: {self.history_index + 1}/{len(self.history)})")
         else:
             self.status_var.set("没有可撤销的操作")
+            messagebox.showinfo("提示", "没有更多可撤销的操作")
+    
+    def redo(self):
+        """重做操作"""
+        if self.history_index < len(self.history) - 1:
+            self.history_index += 1
+            prev = self.history[self.history_index]
+            self.processor.alpha_mask = prev['alpha'].copy()
+            self.processor.processed_image = prev['processed'].copy()
+            self.is_compare_mode = False
+            self.update_preview()
+            self.status_var.set(f"已重做 (历史: {self.history_index + 1}/{len(self.history)})")
+        else:
+            self.status_var.set("没有可重做的操作")
     
     def reset_zoom(self):
         """重置缩放"""
@@ -923,19 +1116,39 @@ class IDPhotoApp:
         self.canvas_processed.reset_zoom()
     
     def toggle_compare(self):
-        """对比原图"""
-        if self.processor.original_image is not None:
-            current = self.canvas_processed.image
-            orig = Image.fromarray(cv2.cvtColor(self.processor.original_image, cv2.COLOR_BGR2RGB))
-            
-            if current and current.size == orig.size:
+        """对比原图 - 修复版本"""
+        if self.processor.original_image is None:
+            return
+        
+        if not self.is_compare_mode:
+            # 进入对比模式
+            if self.current_preview is not None:
+                self.normal_preview = self.current_preview
+                
+                orig_rgb = cv2.cvtColor(self.processor.original_image, cv2.COLOR_BGR2RGB)
+                orig_img = Image.fromarray(orig_rgb)
+                current_img = Image.fromarray(self.current_preview)
+                
+                # 调整大小一致
+                if orig_img.size != current_img.size:
+                    current_img = current_img.resize(orig_img.size, Image.LANCZOS)
+                
                 # 左右拼接对比
-                w, h = current.size
+                w, h = orig_img.size
                 compare = Image.new('RGB', (w * 2, h))
-                compare.paste(orig, (0, 0))
-                compare.paste(current, (w, 0))
+                compare.paste(orig_img, (0, 0))
+                compare.paste(current_img, (w, 0))
+                
                 self.canvas_processed.set_image(np.array(compare))
-                self.status_var.set("对比视图 (按Tab切换回)")
+                self.is_compare_mode = True
+                self.status_var.set("对比模式 (点击对比按钮返回)")
+        else:
+            # 退出对比模式，恢复正常预览
+            self.is_compare_mode = False
+            if self.normal_preview is not None:
+                self.canvas_processed.set_image(self.normal_preview)
+                self.current_preview = self.normal_preview
+                self.status_var.set("已返回预览模式")
     
     def fullscreen_preview(self):
         """全屏预览"""
@@ -943,7 +1156,7 @@ class IDPhotoApp:
             return
             
         top = tk.Toplevel(self.root)
-        top.title("全屏预览")
+        top.title("全屏预览 - 按ESC退出")
         top.attributes('-fullscreen', True)
         top.configure(bg='black')
         
@@ -963,7 +1176,7 @@ class IDPhotoApp:
     def save_file(self, as_png):
         """保存文件"""
         if self.current_preview is None:
-            messagebox.showwarning("提示", "没有可保存的图片！")
+            messagebox.showwarning("提示", "没有可保存的图片！请先处理图片")
             return
             
         ext = '.png' if as_png else '.jpg'
@@ -992,7 +1205,7 @@ class IDPhotoApp:
     def show_help(self):
         """显示使用说明"""
         help_text = """
-📖 证件照智能抠图工具 - 使用说明
+📖 证件照智能抠图工具 v3.0 - 使用说明
 
 【基本操作】
 1. 点击"打开"按钮或拖拽图片到窗口
@@ -1002,12 +1215,13 @@ class IDPhotoApp:
 5. 调整美颜参数使照片更自然
 6. 点击"保存"导出处理后的图片
 
-【功能说明】
-• 高精度抠图：采用多种算法融合，边缘更自然
-• 发丝级优化：自动处理头发丝等半透明边缘
-• 实时预览：所有调整实时生效，所见即所得
-• 批量处理：支持一次处理多张图片
-• 无损导出：支持JPG和透明PNG两种格式
+【v3.0 改进】
+• 修复颜色通道问题，红色蓝色显示正确
+• 增加人脸检测，保护眼睛、鼻子、嘴巴细节
+• 增加头发和衣领区域保护
+• 修复撤销功能，支持撤销/重做
+• 修复对比功能，点击切换对比/预览模式
+• 改进边缘处理，抠图更精细
 
 【温馨提示】
 • 建议使用光线均匀、背景简单的照片
@@ -1031,11 +1245,12 @@ class IDPhotoApp:
 编辑操作:
   Ctrl+R  重置图片
   Ctrl+Z  撤销操作
+  Ctrl+Y  重做操作
 
 视图操作:
   Ctrl+0  重置缩放
   F11     全屏预览
-  Tab     对比原图
+  Tab     对比原图/返回
   ESC     退出全屏
 
 其他:
@@ -1047,7 +1262,7 @@ class IDPhotoApp:
     def show_about(self):
         """显示关于"""
         about_text = """
-证件照智能抠图与换底色工具 v2.0
+证件照智能抠图与换底色工具 v3.0
 
 技术栈:
   • OpenCV - 图像处理
@@ -1055,11 +1270,13 @@ class IDPhotoApp:
   • Tkinter - 图形界面
   • NumPy - 数值计算
 
-特性:
-  ✔ 纯算法实现，无需联网
-  ✔ 无需下载模型权重
-  ✔ 单文件绿色运行
-  ✔ 支持Windows系统
+v3.0 改进:
+  ✔ 修复颜色通道问题
+  ✔ 增加人脸细节保护
+  ✔ 增加头发衣领保护
+  ✔ 修复撤销/重做功能
+  ✔ 修复对比功能
+  ✔ 改进分割算法精度
 
 本软件免费使用，请勿用于商业用途。
         """
@@ -1075,7 +1292,7 @@ class BatchProcessDialog(tk.Toplevel):
     def __init__(self, master, processor):
         super().__init__(master)
         self.title("批量处理")
-        self.geometry("600x500")
+        self.geometry("600x550")
         self.resizable(True, True)
         self.processor = processor
         self.files = []
@@ -1179,8 +1396,8 @@ class BatchProcessDialog(tk.Toplevel):
         if not output_dir:
             return
             
-        # 获取参数
-        bg_color = ImageProcessor.BG_COLORS[self.bg_combo.get()]
+        # 获取参数 - BG_COLORS现在是BGR格式
+        bg_color_bgr = ImageProcessor.BG_COLORS[self.bg_combo.get()]
         size_name = self.size_combo.get()
         save_png = self.png_var.get()
         
@@ -1202,7 +1419,7 @@ class BatchProcessDialog(tk.Toplevel):
         def process_thread():
             processor = ImageProcessor()
             results = processor.batch_process(
-                self.files, output_dir, bg_color, size_name, save_png,
+                self.files, output_dir, bg_color_bgr, size_name, save_png,
                 brightness, contrast, sharpness, progress_cb
             )
             

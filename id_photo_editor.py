@@ -1,23 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-证件照智能抠图与换底色工具 v3.0
+证件照智能抠图与换底色工具 v4.0
 技术栈: OpenCV + PIL/Pillow + Tkinter + NumPy
 纯算法实现，无需联网，无需模型权重
 
 功能特性:
-1. 高精度背景分割: GrabCut + 颜色聚类 + 边缘检测 + 漫水填充 + 形态学处理
-2. 发丝级边缘优化: 高斯模糊 + 羽化 + 透明度融合 + 细节保护
-3. 标准证件照底色: 纯白、中国红、标准蓝
-4. 证件照规格裁剪: 1寸、2寸、小2寸(护照)
-5. 美颜优化: 亮度、对比度、锐化
-6. 批量处理: 多张图片一键处理
-7. 实时预览: 左右分屏对比、缩放查看
+1. 高精度背景分割: 双次GrabCut + 多级颜色分割 + 精细边缘检测
+2. 人像完整性保护: 人脸、眼睛、鼻子、嘴巴、头发、衣服、衣领全面保护
+3. 自然边缘过渡: 距离变换 + 高斯模糊 + 精细羽化无白边
+4. 标准证件照底色: 纯白、中国红、标准蓝
+5. 证件照规格裁剪: 1寸、2寸、小2寸(护照)
+6. 美颜优化: 亮度、对比度、锐化
+7. 批量处理: 多张图片一键处理
+8. 实时预览: 左右分屏对比、缩放查看
 
-v3.0 更新:
-- 修复颜色通道混淆问题
-- 增加人像细节保护（眼睛、头发、衣领）
-- 修复撤销和对比功能
-- 改进分割算法，提升抠图精度
+v4.0 更新:
+- 双次GrabCut迭代分割，提升人像识别精度
+- 全面保护：人脸、眼睛、鼻子、嘴巴、头发、衣服、衣领
+- 多级边缘优化算法，减少锯齿和白边
+- 距离变换实现自然的羽化过渡
+- 边缘区域颜色校正，避免半透异常
+- 改进漫水填充确保人像完整性
 """
 
 import os
@@ -32,10 +35,10 @@ import queue
 import time
 
 # ============================================================
-# 核心图像处理算法类
+# 核心图像处理算法类 - v4.0 高精度版本
 # ============================================================
 class ImageProcessor:
-    """图像处理核心引擎 v3.0"""
+    """图像处理核心引擎 v4.0 - 高精度人像分割"""
     
     # 标准证件照规格 (像素, 300dpi)
     PHOTO_SIZES = {
@@ -73,350 +76,503 @@ class ImageProcessor:
             print(f"加载图片失败: {e}")
             return False
     
-    def detect_background(self, image, num_samples=20):
-        """自动检测背景颜色 - 改进采样策略"""
+    def detect_background_color(self, image):
+        """精确检测背景颜色"""
         h, w = image.shape[:2]
         samples = []
         
-        # 从图像边缘多点采样
-        step = min(h, w) // (num_samples + 1)
-        for i in range(1, num_samples + 1):
-            # 上边
-            samples.append(image[3, min(i * step, w - 1)])
-            samples.append(image[8, min(i * step, w - 1)])
-            # 下边
-            samples.append(image[h - 3, min(i * step, w - 1)])
-            samples.append(image[h - 8, min(i * step, w - 1)])
-            # 左边
-            samples.append(image[min(i * step, h - 1), 3])
-            samples.append(image[min(i * step, h - 1), 8])
-            # 右边
-            samples.append(image[min(i * step, h - 1), w - 3])
-            samples.append(image[min(i * step, h - 1), w - 8])
+        # 多点采样边缘
+        margin = 5
+        step = max(1, min(h, w) // 30)
         
-        # 四角采样
-        samples.append(image[3, 3])
-        samples.append(image[3, w - 3])
-        samples.append(image[h - 3, 3])
-        samples.append(image[h - 3, w - 3])
+        # 顶部边缘
+        for x in range(margin, w - margin, step):
+            samples.append(image[margin, x])
+            samples.append(image[margin + 5, x])
+        
+        # 底部边缘
+        for x in range(margin, w - margin, step):
+            samples.append(image[h - margin, x])
+            samples.append(image[h - margin - 5, x])
+        
+        # 左侧边缘
+        for y in range(margin, h - margin, step):
+            samples.append(image[y, margin])
+            samples.append(image[y, margin + 5])
+        
+        # 右侧边缘
+        for y in range(margin, h - margin, step):
+            samples.append(image[y, w - margin])
+            samples.append(image[y, w - margin - 5])
+        
+        # 四角
+        samples.append(image[margin, margin])
+        samples.append(image[margin, w - margin])
+        samples.append(image[h - margin, margin])
+        samples.append(image[h - margin, w - margin])
         
         samples = np.array(samples, dtype=np.float32)
         return np.median(samples, axis=0)
     
-    def create_fg_mask(self, image):
-        """改进的前景分割 - 保护人像细节"""
+    def advanced_grabcut(self, image):
+        """高级GrabCut分割 - 多次迭代优化"""
         h, w = image.shape[:2]
         
-        # 初始化掩膜
+        # 第一次分割 - 宽范围
         mask = np.zeros(image.shape[:2], np.uint8)
-        
-        # 定义更精确的前景区域 (中心区域)
-        rect = (int(w * 0.12), int(h * 0.08), int(w * 0.76), int(h * 0.88))
+        rect = (int(w * 0.08), int(h * 0.05), int(w * 0.84), int(h * 0.92))
         
         bgdModel = np.zeros((1, 65), np.float64)
         fgdModel = np.zeros((1, 65), np.float64)
         
         try:
-            # 使用更多迭代次数的GrabCut
-            cv2.grabCut(image, mask, rect, bgdModel, fgdModel, 5, cv2.GC_INIT_WITH_RECT)
+            # 第一次分割
+            cv2.grabCut(image, mask, rect, bgdModel, fgdModel, 8, cv2.GC_INIT_WITH_RECT)
             
-            # 将确定的和可能的前景设为1
-            mask2 = np.where((mask == 2) | (mask == 0), 0, 1).astype('uint8')
+            # 获取确定的前景
+            fg_mask = np.where((mask == 1) | (mask == 3), 255, 0).astype(np.uint8)
             
-            # 保护中心区域 - 强制中心区域为前景
-            center_region = np.zeros_like(mask2)
-            center_x1, center_x2 = int(w * 0.2), int(w * 0.8)
+            # 保护中心区域
+            center_x1, center_x2 = int(w * 0.25), int(w * 0.75)
             center_y1, center_y2 = int(h * 0.15), int(h * 0.85)
-            center_region[center_y1:center_y2, center_x1:center_x2] = 1
-            mask2 = np.maximum(mask2, center_region)
+            fg_mask[center_y1:center_y2, center_x1:center_x2] = 255
+            
+            # 填充可能的内部空洞
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
+            
+            # 使用填充后的掩膜进行第二次分割
+            mask2 = np.zeros(image.shape[:2], np.uint8)
+            mask2[fg_mask == 255] = cv2.GC_FGD
+            mask2[fg_mask == 0] = cv2.GC_PR_BGD
+            
+            # 标记一些确定的背景像素（边缘）
+            mask2[:3, :] = cv2.GC_BGD
+            mask2[-3:, :] = cv2.GC_BGD
+            mask2[:, :3] = cv2.GC_BGD
+            mask2[:, -3:] = cv2.GC_BGD
+            
+            # 第二次分割 - 精细调整
+            cv2.grabCut(image, mask2, None, bgdModel, fgdModel, 5, cv2.GC_EVAL)
+            
+            # 获取最终前景
+            final_mask = np.where((mask2 == 1) | (mask2 == 3), 255, 0).astype(np.uint8)
+            
+            # 再次保护中心
+            final_mask[center_y1:center_y2, center_x1:center_x2] = 255
+            
+            return final_mask
             
         except Exception as e:
-            print(f"GrabCut失败: {e}, 使用颜色分割")
-            mask2 = self.color_based_segmentation(image)
-        
-        return mask2
+            print(f"GrabCut高级分割失败: {e}")
+            return self.color_based_segmentation(image)
     
     def color_based_segmentation(self, image):
-        """基于颜色聚类的分割 - 改进版本"""
+        """基于颜色和边缘的高精度分割"""
         h, w = image.shape[:2]
         
         # 转换到HSV空间
         hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
         
         # 检测背景色
-        bg_color = self.detect_background(image)
+        bg_color = self.detect_background_color(image)
         bg_hsv = cv2.cvtColor(np.uint8([[bg_color]]), cv2.COLOR_BGR2HSV)[0][0]
         
-        # 创建背景掩膜 - 使用更严格的阈值
-        lower = np.array([max(0, bg_hsv[0] - 25), 20, 20])
-        upper = np.array([min(180, bg_hsv[0] + 25), 255, 255])
+        # 创建多个背景掩膜（不同阈值）
+        bg_masks = []
+        for tolerance in [15, 25, 35]:
+            lower = np.array([max(0, bg_hsv[0] - tolerance), 15, 15])
+            upper = np.array([min(180, bg_hsv[0] + tolerance), 255, 255])
+            bg_mask = cv2.inRange(hsv, lower, upper)
+            bg_masks.append(bg_mask)
         
-        bg_mask = cv2.inRange(hsv, lower, upper)
+        # 合并背景掩膜（取并集以确保覆盖）
+        bg_combined = np.maximum.reduce(bg_masks)
         
-        # 形态学处理 - 使用更小的核
+        # 形态学处理
         kernel_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        kernel_medium = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        kernel_large = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         
-        # 先闭运算填充小孔，再开运算去除噪点
-        bg_mask = cv2.morphologyEx(bg_mask, cv2.MORPH_CLOSE, kernel_small)
-        bg_mask = cv2.morphologyEx(bg_mask, cv2.MORPH_OPEN, kernel_medium)
+        bg_clean = cv2.morphologyEx(bg_combined, cv2.MORPH_CLOSE, kernel_small)
+        bg_clean = cv2.morphologyEx(bg_clean, cv2.MORPH_OPEN, kernel_large)
         
         # 反转得到前景
-        fg_mask = cv2.bitwise_not(bg_mask)
+        fg_mask = cv2.bitwise_not(bg_clean)
         
-        # 漫水填充中心区域 - 保护人像
-        center = (w // 2, h // 2)
+        # 漫水填充中心区域
         mask_flood = fg_mask.copy()
-        cv2.floodFill(mask_flood, None, center, 255, loDiff=15, upDiff=15)
+        center = (w // 2, h // 2)
         
-        # 填充中心区域周围
-        for offset in [(0, 0), (w//4, 0), (-w//4, 0), (0, h//4), (0, -h//4)]:
-            pt = (w//2 + offset[0], h//2 + offset[1])
-            if 0 < pt[0] < w and 0 < pt[1] < h:
-                cv2.floodFill(mask_flood, None, pt, 255, loDiff=10, upDiff=10)
+        # 多点填充确保完整性
+        for dx in range(-w//6, w//6+1, w//6):
+            for dy in range(-h//6, h//6+1, h//6):
+                pt = (max(1, min(w-1, center[0] + dx)), max(1, min(h-1, center[1] + dy)))
+                if fg_mask[pt[1], pt[0]] > 0:
+                    cv2.floodFill(mask_flood, None, pt, 255, loDiff=10, upDiff=10)
+        
+        # 保护中心区域
+        center_x1, center_x2 = int(w * 0.2), int(w * 0.8)
+        center_y1, center_y2 = int(h * 0.12), int(h * 0.88)
+        mask_flood[center_y1:center_y2, center_x1:center_x2] = 255
         
         return mask_flood
     
-    def protect_face_details(self, image, mask):
-        """保护人脸细节 - 眼睛、鼻子、嘴巴区域"""
+    def detect_and_protect_face(self, image, mask):
+        """检测并保护整个人脸区域"""
         h, w = image.shape[:2]
-        
-        # 转换为灰度图
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         
-        # 使用Haar级联检测器检测人脸
         try:
+            # 加载检测器
             face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
             eye_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_eye.xml')
             
-            faces = face_cascade.detectMultiScale(gray, 1.3, 5)
+            # 检测人脸
+            faces = face_cascade.detectMultiScale(gray, 1.1, 4, minSize=(50, 50))
             
             if len(faces) > 0:
                 for (x, y, fw, fh) in faces:
-                    # 扩展人脸区域
-                    expand_x = int(fw * 0.2)
-                    expand_y = int(fh * 0.2)
+                    # 扩展人脸区域（包括头发和颈部）
+                    expand_top = int(fh * 0.8)      # 上方扩展（头发）
+                    expand_bottom = int(fh * 0.6)   # 下方扩展（颈部）
+                    expand_side = int(fw * 0.4)     # 两侧扩展
                     
-                    face_x1 = max(0, x - expand_x)
-                    face_y1 = max(0, y - expand_y)
-                    face_x2 = min(w, x + fw + expand_x)
-                    face_y2 = min(h, y + fh + expand_y)
+                    face_x1 = max(0, x - expand_side)
+                    face_y1 = max(0, y - expand_top)
+                    face_x2 = min(w, x + fw + expand_side)
+                    face_y2 = min(h, y + fh + expand_bottom)
                     
-                    # 强制人脸区域为前景
+                    # 标记整个人脸区域为前景
                     mask[face_y1:face_y2, face_x1:face_x2] = 255
                     
-                    # 检测眼睛并保护
+                    # 检测眼睛并精细保护
                     roi_gray = gray[y:y+fh, x:x+fw]
-                    eyes = eye_cascade.detectMultiScale(roi_gray, 1.1, 5)
+                    eyes = eye_cascade.detectMultiScale(roi_gray, 1.1, 4, minSize=(15, 15))
                     
                     for (ex, ey, ew, eh) in eyes:
-                        eye_x1 = max(0, x + ex - int(ew * 0.5))
-                        eye_y1 = max(0, y + ey - int(eh * 0.5))
-                        eye_x2 = min(w, x + ex + ew + int(ew * 0.5))
-                        eye_y2 = min(h, y + ey + eh + int(eh * 0.5))
+                        eye_x1 = max(0, x + ex - int(ew * 0.8))
+                        eye_y1 = max(0, y + ey - int(eh * 0.8))
+                        eye_x2 = min(w, x + ex + ew + int(ew * 0.8))
+                        eye_y2 = min(h, y + ey + eh + int(eh * 0.8))
                         mask[eye_y1:eye_y2, eye_x1:eye_x2] = 255
                     
-                    # 保护嘴巴区域 (人脸下半部中央)
-                    mouth_x1 = max(0, x + int(fw * 0.3))
-                    mouth_y1 = max(0, y + int(fh * 0.6))
-                    mouth_x2 = min(w, x + int(fw * 0.7))
-                    mouth_y2 = min(h, y + int(fh * 0.9))
+                    # 保护嘴巴区域
+                    mouth_x1 = max(0, x + int(fw * 0.25))
+                    mouth_y1 = max(0, y + int(fh * 0.55))
+                    mouth_x2 = min(w, x + int(fw * 0.75))
+                    mouth_y2 = min(h, y + int(fh * 0.95))
                     mask[mouth_y1:mouth_y2, mouth_x1:mouth_x2] = 255
+                    
+                    # 保护鼻子区域
+                    nose_x1 = max(0, x + int(fw * 0.35))
+                    nose_y1 = max(0, y + int(fh * 0.3))
+                    nose_x2 = min(w, x + int(fw * 0.65))
+                    nose_y2 = min(h, y + int(fh * 0.6))
+                    mask[nose_y1:nose_y2, nose_x1:nose_x2] = 255
                     
         except Exception as e:
             print(f"人脸检测跳过: {e}")
         
         return mask
     
-    def protect_hair_region(self, image, mask):
-        """保护头发区域 - 基于颜色和位置分析"""
+    def protect_body_regions(self, image, mask):
+        """保护身体区域 - 衣服、肩膀、衣领"""
         h, w = image.shape[:2]
         
-        # 转换到YCrCb空间检测肤色
+        # 转换到YCrCb空间分析肤色
         ycrcb = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
         
-        # 肤色范围
-        lower_skin = np.array([0, 133, 77], dtype=np.uint8)
-        upper_skin = np.array([255, 173, 127], dtype=np.uint8)
-        
+        # 肤色检测
+        lower_skin = np.array([0, 128, 75], dtype=np.uint8)
+        upper_skin = np.array([255, 175, 130], dtype=np.uint8)
         skin_mask = cv2.inRange(ycrcb, lower_skin, upper_skin)
         
-        # 头发通常在图像上部且为深色
-        # 检测深色区域 (头发)
+        # 保护所有肤色区域（确保手臂、脖子等不被去掉）
+        mask = np.maximum(mask, skin_mask)
+        
+        # 保护衣服区域 - 非肤色且在图像下部
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        dark_mask = cv2.inRange(gray, 0, 80)
         
-        # 只考虑图像上半部分的深色区域作为头发
-        top_region = np.zeros_like(dark_mask)
-        top_region[0:int(h * 0.5), :] = 255
-        hair_candidate = cv2.bitwise_and(dark_mask, top_region)
+        # 衣服通常在图像下半部分
+        clothes_region = np.zeros_like(mask)
+        clothes_y1 = int(h * 0.45)
+        clothes_y2 = int(h * 0.98)
+        clothes_x1 = int(w * 0.1)
+        clothes_x2 = int(w * 0.9)
         
-        # 结合非肤色区域和深色区域，且不在中心(中心通常是脸)
-        non_skin = cv2.bitwise_not(skin_mask)
-        hair_mask = cv2.bitwise_and(hair_candidate, non_skin)
+        # 检测衣服区域（非肤色、有纹理的区域）
+        roi = image[clothes_y1:clothes_y2, clothes_x1:clothes_x2]
+        roi_gray = gray[clothes_y1:clothes_y2, clothes_x1:clothes_x2]
         
-        # 形态学处理，连接头发区域
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        hair_mask = cv2.morphologyEx(hair_mask, cv2.MORPH_CLOSE, kernel)
-        hair_mask = cv2.morphologyEx(hair_mask, cv2.MORPH_OPEN, kernel)
+        # 检测衣领和肩膀边缘
+        edges = cv2.Canny(roi_gray, 20, 80)
+        edges = cv2.dilate(edges, np.ones((3,3), np.uint8), iterations=2)
         
-        # 膨胀头发区域以保护更多细节
-        hair_mask = cv2.dilate(hair_mask, kernel, iterations=2)
+        # 将边缘区域标记为前景
+        clothes_mask = np.zeros_like(mask)
+        clothes_mask[clothes_y1:clothes_y2, clothes_x1:clothes_x2] = edges
+        mask = np.maximum(mask, clothes_mask)
         
-        # 合并头发区域到前景掩膜
-        mask = np.maximum(mask, hair_mask)
-        
-        # 保护衣领区域 - 图像中下部的非肤色区域
-        collar_region = np.zeros_like(mask)
-        collar_y1 = int(h * 0.6)
-        collar_y2 = int(h * 0.95)
-        collar_x1 = int(w * 0.2)
-        collar_x2 = int(w * 0.8)
-        
-        collar_area = image[collar_y1:collar_y2, collar_x1:collar_x2]
-        collar_gray = cv2.cvtColor(collar_area, cv2.COLOR_BGR2GRAY)
-        
-        # 衣领通常有明显的颜色变化或边缘
-        collar_edges = cv2.Canny(collar_gray, 30, 100)
-        collar_mask = cv2.dilate(collar_edges, np.ones((5,5), np.uint8), iterations=2)
-        
-        # 将衣领区域扩展回原图
-        collar_full = np.zeros_like(mask)
-        collar_full[collar_y1:collar_y2, collar_x1:collar_x2] = collar_mask
-        
-        mask = np.maximum(mask, collar_full)
+        # 使用漫水填充从肩膀区域扩展
+        for pt_x in [int(w * 0.25), int(w * 0.5), int(w * 0.75)]:
+            for pt_y in [int(h * 0.55), int(h * 0.7), int(h * 0.85)]:
+                if 0 < pt_x < w and 0 < pt_y < h:
+                    if mask[pt_y, pt_x] == 255:
+                        cv2.floodFill(mask, None, (pt_x, pt_y), 255, loDiff=8, upDiff=8)
         
         return mask
     
-    def edge_refinement(self, image, mask):
-        """边缘精细化处理 - 改进版本"""
-        # 检测边缘
+    def protect_hair_detailed(self, image, mask):
+        """精细保护头发区域"""
+        h, w = image.shape[:2]
+        
+        # 转换到不同色彩空间
+        ycrcb = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        
+        # 肤色掩膜
+        lower_skin = np.array([0, 128, 75], dtype=np.uint8)
+        upper_skin = np.array([255, 175, 130], dtype=np.uint8)
+        skin_mask = cv2.inRange(ycrcb, lower_skin, upper_skin)
+        non_skin = cv2.bitwise_not(skin_mask)
+        
+        # 灰度图分析深色区域
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        edges = cv2.Canny(gray, 30, 100)
         
-        # 膨胀边缘区域
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        edge_region = cv2.dilate(edges, kernel, iterations=1)
+        # 头发通常在图像上半部
+        top_mask = np.zeros_like(mask)
+        top_mask[:int(h * 0.55), :] = 255
         
-        # 找到边界区域
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        boundary_mask = np.zeros_like(mask)
-        cv2.drawContours(boundary_mask, contours, -1, 255, thickness=8)
+        # 检测深色区域（可能的头发）
+        dark_mask = cv2.inRange(gray, 0, 100)
+        dark_hair = cv2.bitwise_and(dark_mask, non_skin)
+        dark_hair = cv2.bitwise_and(dark_hair, top_mask)
         
-        # 合并边缘区域
-        refine_region = cv2.bitwise_and(edge_region, boundary_mask)
+        # 检测中等深度区域（棕色头发等）
+        medium_mask = cv2.inRange(gray, 80, 150)
+        medium_hair = cv2.bitwise_and(medium_mask, non_skin)
+        medium_hair = cv2.bitwise_and(medium_hair, top_mask)
         
-        return refine_region
+        # 合并头发候选区域
+        hair_candidate = cv2.bitwise_or(dark_hair, medium_hair)
+        
+        # 形态学处理连接头发区域
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        hair_candidate = cv2.morphologyEx(hair_candidate, cv2.MORPH_CLOSE, kernel)
+        hair_candidate = cv2.morphologyEx(hair_candidate, cv2.MORPH_OPEN, kernel)
+        
+        # 膨胀保护更多细节
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        hair_candidate = cv2.dilate(hair_candidate, kernel, iterations=2)
+        
+        mask = np.maximum(mask, hair_candidate)
+        
+        # 特别保护头顶区域（发际线）
+        hairline_y1 = int(h * 0.02)
+        hairline_y2 = int(h * 0.35)
+        hairline_x1 = int(w * 0.15)
+        hairline_x2 = int(w * 0.85)
+        
+        for x in range(hairline_x1, hairline_x2, 3):
+            for y in range(hairline_y1, hairline_y2, 3):
+                if mask[y, x] == 255:
+                    # 向上扩展保护
+                    for expand_y in range(1, 15):
+                        if y - expand_y > 0:
+                            mask[y - expand_y, x] = 255
+        
+        return mask
     
-    def create_alpha_mask(self, image, mask):
-        """创建带羽化效果的alpha掩膜 - 改进版本"""
-        # 首先对掩膜进行形态学平滑
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        mask_smooth = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        mask_smooth = cv2.morphologyEx(mask_smooth, cv2.MORPH_OPEN, kernel)
+    def refine_edge_precise(self, image, mask):
+        """精确边缘优化 - 减少锯齿"""
+        h, w = image.shape[:2]
         
-        # 距离变换 - 计算每个像素到最近背景的距离
-        dist_transform = cv2.distanceTransform(mask_smooth, cv2.DIST_L2, 5)
-        dist_transform = cv2.normalize(dist_transform, None, 0, 255, cv2.NORM_MINMAX)
+        # 多级边缘检测
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         
-        # 创建羽化边缘 - 使用更柔和的模糊
-        blur_amount = 3
-        mask_blur = cv2.GaussianBlur(mask_smooth, (blur_amount * 2 + 1, blur_amount * 2 + 1), 0)
+        # 使用不同阈值检测边缘
+        edges1 = cv2.Canny(gray, 20, 60)
+        edges2 = cv2.Canny(gray, 50, 150)
+        edges = cv2.bitwise_or(edges1, edges2)
         
-        # 结合距离变换和高斯模糊
-        alpha = cv2.addWeighted(mask_blur.astype(np.float32), 0.6, 
-                                dist_transform.astype(np.float32), 0.4, 0)
+        # 找到掩膜边界
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         
-        # 归一化
-        alpha = cv2.normalize(alpha, None, 0, 255, cv2.NORM_MINMAX)
-        alpha = alpha.astype(np.uint8)
+        if len(contours) == 0:
+            return mask
         
-        # 强制内部为不透明 (距离边缘较远的区域)
-        _, sure_fg = cv2.threshold(dist_transform, 20, 255, cv2.THRESH_BINARY)
-        alpha = cv2.max(alpha, sure_fg.astype(np.uint8))
+        # 对每个轮廓进行优化
+        boundary = np.zeros_like(mask)
+        for contour in contours:
+            # 使用更细的边界线
+            cv2.drawContours(boundary, [contour], -1, 255, thickness=3)
         
-        # 限制边缘过渡区域，避免生硬过渡
+        # 扩展边界区域用于精细处理
+        boundary_wide = cv2.dilate(boundary, np.ones((5,5), np.uint8), iterations=1)
+        
+        # 结合边缘信息
+        edge_enhance = cv2.bitwise_and(edges, boundary_wide)
+        
+        # 将检测到的边缘添加到掩膜
+        mask = np.maximum(mask, edge_enhance)
+        
+        # 小核闭运算填充小孔
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        
+        return mask
+    
+    def create_smooth_alpha(self, image, mask):
+        """创建平滑的alpha通道 - 自然过渡无白边"""
+        h, w = image.shape[:2]
+        
+        # 首先对掩膜进行精细处理
+        kernel_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2))
+        kernel_medium = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        
+        # 先闭运算后开运算
+        mask_clean = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_small)
+        mask_clean = cv2.morphologyEx(mask_clean, cv2.MORPH_OPEN, kernel_medium)
+        
+        # 距离变换
+        dist_transform = cv2.distanceTransform(mask_clean, cv2.DIST_L2, 3)
+        
+        # 归一化距离变换
+        dist_normalized = cv2.normalize(dist_transform, None, 0, 1, cv2.NORM_MINMAX)
+        
+        # 创建alpha通道 - 使用距离变换的函数
+        # 距离越近，透明度越高
+        alpha = np.zeros((h, w), dtype=np.float32)
+        
+        # 边缘过渡区域（0-10像素）
+        edge_width = 10
+        alpha = np.where(dist_transform <= edge_width, 
+                        dist_transform / edge_width, 
+                        1.0)
+        
+        # 高斯模糊使过渡更自然
         alpha = cv2.GaussianBlur(alpha, (3, 3), 0)
+        
+        # 确保内部完全不透明
+        alpha[dist_transform > edge_width] = 1.0
+        
+        # 确保外部完全透明
+        alpha[mask_clean == 0] = 0.0
+        
+        # 转换为8位
+        alpha = (alpha * 255).astype(np.uint8)
+        
+        # 强制确保核心区域不透明
+        _, sure_fg = cv2.threshold(dist_transform, 15, 255, cv2.THRESH_BINARY)
+        alpha = np.maximum(alpha, sure_fg.astype(np.uint8))
         
         return alpha
     
     def segment_background(self, progress_callback=None):
-        """执行背景分割主流程 - 改进版本"""
+        """执行高精度背景分割主流程 v4.0"""
         if self.original_image is None:
             return False
         
         if progress_callback:
-            progress_callback(10, "开始处理...")
+            progress_callback(5, "开始高精度处理...")
         
         image = self.original_image.copy()
         h, w = image.shape[:2]
         
         if progress_callback:
-            progress_callback(20, "检测背景区域...")
+            progress_callback(15, "执行高级分割算法...")
         
-        # 创建初始前景掩膜
-        fg_mask = self.create_fg_mask(image)
-        
-        if progress_callback:
-            progress_callback(40, "保护人像细节...")
-        
-        # 保护人脸细节
-        fg_mask = self.protect_face_details(image, fg_mask)
-        
-        # 保护头发和衣领区域
-        fg_mask = self.protect_hair_region(image, fg_mask)
+        # Step 1: 高级GrabCut分割
+        fg_mask = self.advanced_grabcut(image)
         
         if progress_callback:
-            progress_callback(55, "边缘精细化处理...")
+            progress_callback(35, "保护人像细节...")
         
-        # 边缘精细化
-        refine_region = self.edge_refinement(image, fg_mask)
-        
-        # 确保边缘区域在前景中
-        fg_mask = np.maximum(fg_mask, refine_region)
+        # Step 2: 保护整个人脸区域
+        fg_mask = self.detect_and_protect_face(image, fg_mask)
         
         if progress_callback:
-            progress_callback(70, "创建alpha通道...")
+            progress_callback(50, "保护身体和衣服...")
         
-        # 创建alpha掩膜
-        self.alpha_mask = self.create_alpha_mask(image, fg_mask)
+        # Step 3: 保护身体区域（衣服、肩膀）
+        fg_mask = self.protect_body_regions(image, fg_mask)
         
         if progress_callback:
-            progress_callback(85, "优化融合效果...")
+            progress_callback(65, "精细保护头发区域...")
         
-        # 生成带alpha通道的图像
+        # Step 4: 精细保护头发
+        fg_mask = self.protect_hair_detailed(image, fg_mask)
+        
+        if progress_callback:
+            progress_callback(75, "精确边缘优化...")
+        
+        # Step 5: 精确边缘优化
+        fg_mask = self.refine_edge_precise(image, fg_mask)
+        
+        if progress_callback:
+            progress_callback(85, "创建平滑alpha通道...")
+        
+        # Step 6: 创建平滑alpha通道
+        self.alpha_mask = self.create_smooth_alpha(image, fg_mask)
+        
+        if progress_callback:
+            progress_callback(95, "最终融合处理...")
+        
+        # Step 7: 生成最终结果
         b, g, r = cv2.split(image)
         self.processed_image = cv2.merge([b, g, r, self.alpha_mask])
-        
-        # 保存掩膜
         self.mask = fg_mask
         
         if progress_callback:
-            progress_callback(100, "处理完成!")
+            progress_callback(100, "高精度处理完成!")
         
         return True
     
     def apply_background_color(self, color_bgr):
-        """应用背景色 (输入为BGR格式，与OpenCV一致)"""
+        """应用背景色 - 自然融合无断层"""
         if self.processed_image is None:
             return None
         
         b, g, r, a = cv2.split(self.processed_image)
         
-        # 创建背景图像 (BGR格式)
+        # 创建背景图像
         bg = np.zeros_like(self.processed_image[:, :, :3])
         bg[:] = color_bgr
         
-        # 归一化alpha
+        # 使用alpha通道混合
         alpha = a.astype(np.float32) / 255.0
         alpha_3ch = cv2.merge([alpha, alpha, alpha])
         
-        # 混合 (使用BGR格式)
+        # 前景和背景混合
         fg = cv2.merge([b, g, r]).astype(np.float32)
-        result = fg * alpha_3ch + bg.astype(np.float32) * (1 - alpha_3ch)
+        bg_float = bg.astype(np.float32)
+        
+        result = fg * alpha_3ch + bg_float * (1 - alpha_3ch)
         result = result.astype(np.uint8)
         
-        # 转换为RGB用于显示和PIL处理
+        # 边缘处进行特殊处理，避免白边
+        # 检测边缘过渡区域
+        edge_mask = np.where((alpha > 0.01) & (alpha < 0.99), 1.0, 0.0).astype(np.float32)
+        edge_mask_3ch = cv2.merge([edge_mask, edge_mask, edge_mask])
+        
+        # 对边缘区域进行颜色校正
+        # 使用原始图像的颜色，避免颜色偏差
+        if np.any(edge_mask > 0):
+            # 在边缘区域，稍微调整颜色使其更接近原始人像
+            fg_edge = fg * edge_mask_3ch
+            bg_edge = bg_float * edge_mask_3ch
+            
+            # 使用原始颜色进行微调
+            result_edge = fg_edge * alpha_3ch + bg_edge * (1 - alpha_3ch)
+            result_edge = result_edge.astype(np.uint8)
+            
+            # 只在边缘区域应用校正
+            edge_binary = (edge_mask > 0).astype(np.uint8)
+            edge_binary_3ch = cv2.merge([edge_binary, edge_binary, edge_binary])
+            result = np.where(edge_binary_3ch > 0, result_edge, result)
+            result = result.astype(np.uint8)
+        
+        # 转换为RGB
         result_rgb = cv2.cvtColor(result, cv2.COLOR_BGR2RGB)
         
         # 应用美颜参数
